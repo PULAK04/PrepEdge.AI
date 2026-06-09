@@ -1,0 +1,44 @@
+@import "tailwindcss";
+
+/* Dark theme overrides for utility classes */
+html, body, #root {
+	height: 100%;
+}
+
+body {
+	background-color: #0b1220;
+	color: #e6eef8;
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+}
+
+/* Replace common light utility backgrounds with dark panels */
+.bg-white,
+.bg-gray-50,
+.bg-gray-100 {
+	background-color: #0f1724 !important;
+}
+
+/* Muted and primary text adjustments */
+.text-gray-600 { color: #9ca3af !important; }
+.text-gray-800,
+.text-black { color: #e6eef8 !important; }
+
+/* Softer borders on dark backgrounds */
+.border-gray-200,
+.border-gray-100 { border-color: rgba(255,255,255,0.06) !important; }
+
+/* Make inputs/panels more legible */
+.bg-gradient-to-r.from-emerald-600.to-teal-500 { /* keep accent buttons as-is */ }
+
+/* Ensure buttons and controls that assumed dark text remain readable */
+.text-white { color: #ffffff !important; }
+
+/* Reduce heavy shadows on dark backgrounds */
+.shadow, .shadow-sm, .shadow-md, .shadow-lg, .shadow-xl, .shadow-2xl { box-shadow: 0 1px 4px rgba(2,6,23,0.6) !important; }
+
+/* Utility: full-height main screens */
+.min-h-screen { min-height: 100vh; }
+
+/* Tweak cards and panes for better contrast */
+.rounded-2xl, .rounded-3xl { background-clip: padding-box; }
