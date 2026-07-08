@@ -1,24 +1,85 @@
-import fs from "fs"
 import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
 import { askAi } from "../services/openRouter.service.js";
 import User from "../models/user.model.js";
 import Interview from "../models/interview.model.js";
+import cloudinary from "../config/cloudinary.js";
+import { deleteCache } from "../middlewares/cache.js";
+import crypto from "crypto";
+import redis from "../config/redis.js";
+
+const uploadResumeToCloudinary = async (fileBuffer, retries = 3) => {
+  for (let attempt = 1; attempt <= retries; attempt++) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+          {
+            folder: "PrepEdge/resumes",
+            resource_type: "raw",
+            timeout: 120000,
+          },
+          (error, result) => {
+            if (error) return reject(error);
+            resolve(result);
+          }
+        );
+
+        stream.end(fileBuffer);
+      });
+    } catch (error) {
+      console.log(`Cloudinary upload attempt ${attempt} failed:`, error.message);
+
+      if (error.http_code === 403) {
+        const permissionError = new Error(
+          "Cloudinary API key lacks upload permissions. Use the Root API key or assign an upload role to this key in Cloudinary Console."
+        );
+        permissionError.http_code = 403;
+        throw permissionError;
+      }
+
+      if (attempt === retries) {
+        throw error;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  }
+};
+
+
+
+
 
 export const analyzeResume = async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ message: "Resume required" });
     }
-    const filepath = req.file.path
 
-    const fileBuffer = await fs.promises.readFile(filepath)
-    const uint8Array = new Uint8Array(fileBuffer)
+    const fileBuffer = req.file.buffer;
+
+    const resumeHash = crypto
+      .createHash("sha256")
+      .update(fileBuffer)
+      .digest("hex");
+
+    const cacheKey = `resume-analysis:${req.userId}:${resumeHash}`;
+
+    try {
+      const cachedResumeAnalysis = await redis.get(cacheKey);
+
+      if (cachedResumeAnalysis) {
+        return res.status(200).json(JSON.parse(cachedResumeAnalysis));
+      }
+    } catch (error) {
+      console.log("Redis cache get error:", error.message);
+    }
+
+    const uint8Array = new Uint8Array(fileBuffer);
 
     const pdf = await pdfjsLib.getDocument({ data: uint8Array }).promise;
 
     let resumeText = "";
 
-    // Extract text from all pages
     for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
       const page = await pdf.getPage(pageNum);
       const content = await page.getTextContent();
@@ -27,10 +88,11 @@ export const analyzeResume = async (req, res) => {
       resumeText += pageText + "\n";
     }
 
-
     resumeText = resumeText
       .replace(/\s+/g, " ")
       .trim();
+
+    const uploadResult = await uploadResumeToCloudinary(fileBuffer);
 
     const messages = [
       {
@@ -54,47 +116,66 @@ Return strictly JSON:
       }
     ];
 
-
-    const aiResponse = await askAi(messages)
+    const aiResponse = await askAi(messages);
 
     const parsed = JSON.parse(aiResponse);
 
-    fs.unlinkSync(filepath)
-
-
-    res.json({
+    const responseData = {
       role: parsed.role,
       experience: parsed.experience,
       projects: parsed.projects,
       skills: parsed.skills,
-      resumeText
-    });
+      resumeText,
+      resumeUrl: uploadResult.secure_url,
+      resumePublicId: uploadResult.public_id,
+    };
+
+    try {
+      await redis.set(
+        cacheKey,
+        JSON.stringify(responseData),
+        "EX",
+        24 * 60 * 60
+      );
+    } catch (error) {
+      console.log("Redis cache set error:", error.message);
+    }
+
+    return res.status(200).json(responseData);
 
   } catch (error) {
     console.error(error);
-
-    if (req.file && fs.existsSync(req.file.path)) {
-      fs.unlinkSync(req.file.path);
-    }
-
     return res.status(500).json({ message: error.message });
   }
 };
 
 
+
+
 export const generateQuestion = async (req, res) => {
   try {
-    let { role, experience, mode, resumeText, projects, skills } = req.body
+    let {
+      role,
+      experience,
+      mode,
+      resumeText,
+      resumeUrl,
+      resumePublicId,
+      projects,
+      skills
+    } = req.body;
 
     role = role?.trim();
     experience = experience?.trim();
     mode = mode?.trim();
 
-    if (!role || !experience || !mode) {
-      return res.status(400).json({ message: "Role, Experience and Mode are required." })
+    if (!role || !experience || !mode || !resumeUrl) {
+      return res.status(400).json({
+        message: "Role, Experience, Mode and Resume URL are required."
+      });
     }
 
-    const user = await User.findById(req.userId)
+    const user = await User.findById(req.userId);
 
     if (!user) {
       return res.status(404).json({
@@ -134,7 +215,6 @@ export const generateQuestion = async (req, res) => {
     }
 
     const messages = [
-
       {
         role: "system",
         content: `
@@ -163,23 +243,19 @@ Question 5 → hard
 
 Make questions based on the candidate’s role, experience,interviewMode, projects, skills, and resume details.
 `
-      }
-      ,
+      },
       {
         role: "user",
         content: userPrompt
       }
     ];
 
-
-    const aiResponse = await askAi(messages)
+    const aiResponse = await askAi(messages);
 
     if (!aiResponse || !aiResponse.trim()) {
-
       return res.status(500).json({
         message: "AI returned empty response."
       });
-
     }
 
     const questionsArray = aiResponse
@@ -189,7 +265,6 @@ Make questions based on the candidate’s role, experience,interviewMode, projec
       .slice(0, 5);
 
     if (questionsArray.length === 0) {
-
       return res.status(500).json({
         message: "AI failed to generate questions."
       });
@@ -203,13 +278,16 @@ Make questions based on the candidate’s role, experience,interviewMode, projec
       role,
       experience,
       mode,
-      resumeText: safeResume,
+      resumeUrl,
+      resumePublicId,
       questions: questionsArray.map((q, index) => ({
         question: q,
         difficulty: ["easy", "easy", "medium", "medium", "hard"][index],
         timeLimit: [60, 60, 90, 90, 120][index],
       }))
-    })
+    });
+
+    await deleteCache(`interviews:${req.userId}`);
 
     res.json({
       interviewId: interview._id,
@@ -218,19 +296,20 @@ Make questions based on the candidate’s role, experience,interviewMode, projec
       questions: interview.questions
     });
   } catch (error) {
-    return res.status(500).json({ message: `failed to create interview ${error}` })
+    return res.status(500).json({ message: `failed to create interview ${error}` });
   }
-}
+};
+
+
 
 
 export const submitAnswer = async (req, res) => {
   try {
-    const { interviewId, questionIndex, answer, timeTaken } = req.body
+    const { interviewId, questionIndex, answer, timeTaken } = req.body;
 
-    const interview = await Interview.findById(interviewId)
-    const question = interview.questions[questionIndex]
+    const interview = await Interview.findById(interviewId);
+    const question = interview.questions[questionIndex];
 
-    // If no answer
     if (!answer) {
       question.score = 0;
       question.feedback = "You did not submit an answer.";
@@ -243,7 +322,6 @@ export const submitAnswer = async (req, res) => {
       });
     }
 
-    // If time exceeded
     if (timeTaken > question.timeLimit) {
       question.score = 0;
       question.feedback = "Time limit exceeded. Answer not evaluated.";
@@ -255,7 +333,6 @@ export const submitAnswer = async (req, res) => {
         feedback: question.feedback
       });
     }
-
 
     const messages = [
       {
@@ -300,8 +377,7 @@ Return ONLY valid JSON in this format:
   "feedback": "short human feedback"
 }
 `
-      }
-      ,
+      },
       {
         role: "user",
         content: `
@@ -311,9 +387,7 @@ Answer: ${answer}
       }
     ];
 
-
-    const aiResponse = await askAi(messages)
-
+    const aiResponse = await askAi(messages);
 
     const parsed = JSON.parse(aiResponse);
 
@@ -323,23 +397,29 @@ Answer: ${answer}
     question.correctness = parsed.correctness;
     question.score = parsed.finalScore;
     question.feedback = parsed.feedback;
+
     await interview.save();
 
+    await deleteCache(`report:${req.userId}:${interviewId}`);
 
-    return res.status(200).json({ feedback: parsed.feedback })
+    return res.status(200).json({ feedback: parsed.feedback });
   } catch (error) {
-    return res.status(500).json({ message: `failed to submit answer ${error}` })
-
+    return res.status(500).json({ message: `failed to submit answer ${error}` });
   }
-}
+};
+
+
+
+
 
 
 export const finishInterview = async (req, res) => {
   try {
-    const { interviewId } = req.body
-    const interview = await Interview.findById(interviewId)
+    const { interviewId } = req.body;
+    const interview = await Interview.findById(interviewId);
+
     if (!interview) {
-      return res.status(400).json({ message: "failed to find Interview" })
+      return res.status(400).json({ message: "failed to find Interview" });
     }
 
     const totalQuestions = interview.questions.length;
@@ -377,6 +457,11 @@ export const finishInterview = async (req, res) => {
 
     await interview.save();
 
+    await deleteCache(
+  `interviews:${req.userId}`,
+  `report:${req.userId}:${interviewId}`
+);
+
     return res.status(200).json({
       finalScore: Number(finalScore.toFixed(1)),
       confidence: Number(avgConfidence.toFixed(1)),
@@ -390,11 +475,14 @@ export const finishInterview = async (req, res) => {
         communication: q.communication || 0,
         correctness: q.correctness || 0,
       })),
-    })
+    });
   } catch (error) {
-    return res.status(500).json({ message: `failed to finish Interview ${error}` })
+    return res.status(500).json({ message: `failed to finish Interview ${error}` });
   }
-}
+};
+
+
+
 
 
 export const getMyInterviews = async (req, res) => {
@@ -403,21 +491,26 @@ export const getMyInterviews = async (req, res) => {
       .sort({ createdAt: -1 })
       .select("role experience mode finalScore status createdAt");
 
-    return res.status(200).json(interviews)
+    return res.status(200).json(interviews);
 
   } catch (error) {
-    return res.status(500).json({ message: `failed to find currentUser Interview ${error}` })
+    return res.status(500).json({ message: `failed to find currentUser Interview ${error}` });
   }
-}
+};
+
+
+
+
+
+
 
 export const getInterviewReport = async (req, res) => {
   try {
-    const interview = await Interview.findById(req.params.id)
+    const interview = await Interview.findById(req.params.id);
 
     if (!interview) {
       return res.status(404).json({ message: "Interview not found" });
     }
-
 
     const totalQuestions = interview.questions.length;
 
@@ -430,6 +523,7 @@ export const getInterviewReport = async (req, res) => {
       totalCommunication += q.communication || 0;
       totalCorrectness += q.correctness || 0;
     });
+
     const avgConfidence = totalQuestions
       ? totalConfidence / totalQuestions
       : 0;
@@ -451,10 +545,6 @@ export const getInterviewReport = async (req, res) => {
     });
 
   } catch (error) {
-    return res.status(500).json({ message: `failed to find currentUser Interview report ${error}` })
+    return res.status(500).json({ message: `failed to find currentUser Interview report ${error}` });
   }
-}
-
-
-
-
+};

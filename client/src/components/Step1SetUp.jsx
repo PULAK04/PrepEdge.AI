@@ -24,6 +24,8 @@ function Step1SetUp({ onStart }) {
     const [projects, setProjects] = useState([]);
     const [skills, setSkills] = useState([]);
     const [resumeText, setResumeText] = useState("");
+    const [resumeUrl, setResumeUrl] = useState("");
+    const [resumePublicId, setResumePublicId] = useState("");
     const [analysisDone, setAnalysisDone] = useState(false);
     const [analyzing, setAnalyzing] = useState(false);
 
@@ -39,6 +41,8 @@ function Step1SetUp({ onStart }) {
             setProjects(result.data.projects || []);
             setSkills(result.data.skills || []);
             setResumeText(result.data.resumeText || "");
+            setResumeUrl(result.data.resumeUrl || "");
+            setResumePublicId(result.data.resumePublicId || "");
             setAnalysisDone(true);
             setAnalyzing(false);
         } catch (error) {
@@ -51,7 +55,7 @@ function Step1SetUp({ onStart }) {
         setLoading(true)
         try {
             const result = await axios.post(ServerUrl + "/api/interview/generate-questions",
-                { role, experience, mode, resumeText, projects, skills },
+                { role, experience, mode, resumeText, resumeUrl, resumePublicId, projects, skills },
                 { withCredentials: true })
             if (userData) {
                 dispatch(setUserData({ ...userData, credits: result.data.creditsLeft }))
